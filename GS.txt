@@ -1,0 +1,1218 @@
+📁 ReplicatedStorage
+ReplicatedStorage
+│
+├── TimerManager (ModuleScript)
+	-- Start Game Server Handler
+-- This script manages server-side game start logic, teleportation, and timer
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+-- RemoteEvent to communicate with clients
+local startGameEvent = ReplicatedStorage:WaitForChild("StartGameEvent")
+local getTimeRemaining = ReplicatedStorage:WaitForChild("GetTimeRemaining")
+
+-- Configuration
+local GAME_TIME_LIMIT = 300 -- 5 minutes in seconds
+local SPAWN_LOCATION_NAME = "StartSpawn"
+
+-- Track which players have started the game
+local playersWhoStarted = {}
+local playerTimers = {}
+
+-- Find the spawn location
+local function getSpawnLocation()
+    return Workspace:WaitForChild(SPAWN_LOCATION_NAME, 5)
+end
+
+-- Teleport player to spawn location
+local function teleportPlayerToSpawn(player)
+    local character = player.Character
+    if not character then
+        character = player.CharacterAdded:Wait()
+    end
+    
+    local humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+    local spawnLocation = getSpawnLocation()
+    
+    if spawnLocation and humanoidRootPart then
+        humanoidRootPart.CFrame = spawnLocation.CFrame * CFrame.new(0, 3, 0)
+        return true
+    end
+    
+    return false
+end
+
+-- Start timer for a player
+local function startPlayerTimer(player)
+    if playerTimers[player] then
+        print("[StartGameServer] Timer already started for " .. player.Name)
+        return -- Timer already started
+    end
+    
+    local timeRemaining = GAME_TIME_LIMIT
+    playerTimers[player] = timeRemaining
+    
+    print("[StartGameServer] Starting timer for " .. player.Name .. " with " .. timeRemaining .. " seconds")
+    
+    -- Create a timer in the player's leaderstats or a custom folder
+    local stats = player:FindFirstChild("leaderstats")
+    if not stats then
+        stats = Instance.new("Folder")
+        stats.Name = "leaderstats"
+        stats.Parent = player
+    end
+    
+    local timeValue = stats:FindFirstChild("TimeRemaining")
+    if not timeValue then
+        timeValue = Instance.new("IntValue")
+        timeValue.Name = "TimeRemaining"
+        timeValue.Parent = stats
+    end
+    
+    -- Update timer every second
+    local connection
+    connection = game:GetService("RunService").Heartbeat:Connect(function(deltaTime)
+        if not player or not player.Parent then
+            -- Player left the game
+            print("[StartGameServer] Player " .. player.Name .. " left, cleaning up timer")
+            if connection then
+                connection:Disconnect()
+            end
+            return
+        end
+        
+        timeRemaining -= deltaTime
+        
+        if timeRemaining <= 0 then
+            timeRemaining = 0
+            if connection then
+                connection:Disconnect()
+            end
+            
+            -- Time's up - handle game over
+            print("[StartGameServer] Time's up for " .. player.Name)
+            handleTimeUp(player)
+        end
+        
+        -- Update the display value
+        timeValue.Value = math.floor(timeRemaining)
+    end)
+    
+    -- Store connection for cleanup
+    playerTimers[player] = {
+        timeRemaining = timeRemaining,
+        connection = connection
+    }
+end
+
+-- Handle when time runs out for a player
+local function handleTimeUp(player)
+    local character = player.Character
+    if character then
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid.Health > 0 then
+            humanoid.Health = 0 -- Kill the player
+        end
+    end
+    
+    -- Notify player that time is up
+    local stats = player:FindFirstChild("leaderstats")
+    if stats then
+        local timeValue = stats:FindFirstChild("TimeRemaining")
+        if timeValue then
+            timeValue.Value = 0
+        end
+    end
+end
+
+-- Handle player starting the game
+local function onPlayerStartedGame(player)
+    print("[StartGameServer] Received start request from: " .. player.Name)
+    
+    if playersWhoStarted[player] then
+        print("[StartGameServer] Player " .. player.Name .. " already started")
+        return -- Player already started
+    end
+    
+    playersWhoStarted[player] = true
+    
+    -- Teleport player to spawn location
+    local success = teleportPlayerToSpawn(player)
+    if not success then
+        warn("Failed to teleport player " .. player.Name .. " to spawn location")
+    else
+        print("[StartGameServer] Successfully teleported " .. player.Name .. " to spawn")
+    end
+    
+    -- Start the player's timer
+    startPlayerTimer(player)
+    
+    print("[StartGameServer] " .. player.Name .. " has started the game!")
+end
+
+-- Clean up when player leaves
+local function onPlayerRemoving(player)
+    playersWhoStarted[player] = nil
+    
+    -- Clean up timer
+    local timerData = playerTimers[player]
+    if timerData and timerData.connection then
+        timerData.connection:Disconnect()
+    end
+    playerTimers[player] = nil
+end
+
+-- Connect to the RemoteEvent
+startGameEvent.OnServerEvent:Connect(function(player)
+    onPlayerStartedGame(player)
+end)
+
+-- Handle time queries from clients
+getTimeRemaining.OnServerInvoke = function(player)
+    local timerData = playerTimers[player]
+    if timerData then
+        return math.floor(timerData.timeRemaining)
+    else
+        return GAME_TIME_LIMIT -- Return full time if game hasn't started
+    end
+end
+
+-- Handle players leaving the game
+Players.PlayerRemoving:Connect(onPlayerRemoving)
+
+-- Initialize for players already in the game
+for _, player in pairs(Players:GetPlayers()) do
+    -- Don't auto-start - wait for them to click the button
+    -- This ensures the start sequence works for players who joined before the script ran
+end
+
+print("StartGameServer initialized successfully")
+
+├── MoneyManager (ModuleScript)
+│	-- MoneyManager (AUTHORITATIVE, RESPAWN-SAFE)
+
+local DataStoreService = game:GetService("DataStoreService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+local moneyStore = DataStoreService:GetDataStore("PlayerMoneyStore")
+
+local UpdateMoneyEvent = ReplicatedStorage:FindFirstChild("UpdateMoneyEvent")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+UpdateMoneyEvent.Name = "UpdateMoneyEvent"
+
+local MoneyManager = {}
+local playerMoney = {}
+
+local function getMoneyValue(player)
+	local moneyValue = player:FindFirstChild("PlayerMoney")
+	if not moneyValue then
+		moneyValue = Instance.new("IntValue")
+		moneyValue.Name = "PlayerMoney"
+		moneyValue.Parent = player
+	end
+	return moneyValue
+end
+
+function MoneyManager.LoadMoney(player)
+	local key = "Player_" .. player.UserId
+	local success, data = pcall(function()
+		return moneyStore:GetAsync(key)
+	end)
+
+	local amount = (success and type(data) == "number") and data or 0
+	playerMoney[player.UserId] = amount
+
+	local moneyValue = getMoneyValue(player)
+	moneyValue.Value = amount
+
+	UpdateMoneyEvent:FireClient(player, amount, 0)
+end
+
+function MoneyManager.SaveMoney(player)
+	local uid = player.UserId
+	local amount = playerMoney[uid]
+	if amount == nil then return end
+
+	pcall(function()
+		moneyStore:SetAsync("Player_" .. uid, amount)
+	end)
+end
+
+function MoneyManager.SetMoney(player, amount)
+	local uid = player.UserId
+	local previous = playerMoney[uid] or 0
+	amount = math.floor(math.max(0, amount))
+
+	playerMoney[uid] = amount
+	getMoneyValue(player).Value = amount
+
+	UpdateMoneyEvent:FireClient(player, amount, amount - previous)
+end
+
+function MoneyManager.AddMoney(player, amount)
+	if not playerMoney[player.UserId] then return end
+	MoneyManager.SetMoney(player, playerMoney[player.UserId] + amount)
+end
+
+function MoneyManager.Init()
+	Players.PlayerAdded:Connect(function(player)
+		MoneyManager.LoadMoney(player)
+
+		-- 🔁 RESYNC MONEY AFTER EVERY RESPAWN
+		player.CharacterAdded:Connect(function()
+			task.wait(0.1) -- allow UI to exist
+			local amount = playerMoney[player.UserId] or 0
+			UpdateMoneyEvent:FireClient(player, amount, 0)
+		end)
+	end)
+
+	Players.PlayerRemoving:Connect(function(player)
+		MoneyManager.SaveMoney(player)
+		playerMoney[player.UserId] = nil
+	end)
+
+	-- Autosave
+	task.spawn(function()
+		while task.wait(60) do
+			for _, pl in ipairs(Players:GetPlayers()) do
+				MoneyManager.SaveMoney(pl)
+			end
+		end
+	end)
+end
+
+
+return MoneyManager
+	
+├── GetTimeRemaining (RemoteFunction)
+├── LeaderboardUpdater (RemoteEvent)
+├── PlayerLostTime (RemoteEvent)
+├── ShowFloatingTimeMessage (RemoteEvent)
+├── StartGameEvent (RemoteEvent)
+├── UpdateMoneyEvent (RemoteEvent)
+├── UpdatePlayerTimer (RemoteEvent)
+
+
+
+
+Confirmed usage
+
+TimerManager is required by server scripts in Workspace
+
+MoneyManager is required by TimerManager
+
+All three RemoteEvents are actively fired and listened to : 
+├── UpdatePlayerTimer (RemoteEvent)
+├── ShowFloatingTimeMessage (RemoteEvent)
+├── UpdateMoneyEvent (RemoteEvent)
+-------------------------------------------------------------------------------------------
+📁 ServerScriptService
+ServerScriptService (Everything here is a server script)
+│
+└── CustomSpawnLocation: 
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+
+local spawnPart = Workspace:FindFirstChild("spawn")
+if not spawnPart then
+    warn("Spawn part not found in Workspace!")
+    return
+end
+
+local function spawnAbovePart(character)
+    local pivot = spawnPart:GetPivot()
+    local newCFrame = pivot + Vector3.new(0, 5, 0)
+    character:PivotTo(newCFrame)
+end
+
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function(character)
+        spawnAbovePart(character)
+    end)
+end)
+
+for _, player in Players:GetPlayers() do
+    player.CharacterAdded:Connect(function(character)
+        spawnAbovePart(character)
+    end)
+end
+
+├── InitializeManagers :
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+require(ReplicatedStorage:WaitForChild("MoneyManager")).Init()
+require(ReplicatedStorage:WaitForChild("TimerManager")).Init()
+
+print("Systems initialized")
+
+├── KillbrickHandler: 
+
+local CollectionService = game:GetService("CollectionService")
+
+local function setupKillbrick(part)
+    if part:IsA("BasePart") then
+        part.Touched:Connect(function(hit)
+            local character = hit.Parent
+            local humanoid = character:FindFirstChild("Humanoid")
+            if humanoid then
+                humanoid.Health = nil
+            end
+        end)
+    end
+end
+
+-- Setup killbrick effect for all currently tagged parts
+local taggedParts = CollectionService:GetTagged("Killbrick")
+for i, part in taggedParts do
+    setupKillbrick(part)
+end
+
+-- Listen for new parts being tagged as Killbrick
+CollectionService:GetInstanceAddedSignal("Killbrick"):Connect(function(part)
+    setupKillbrick(part)
+end)
+
+├── LeaderboardManager 
+
+--// LeaderboardManager (ServerScriptService)
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local MoneyManager = require(ReplicatedStorage:WaitForChild("MoneyManager"))
+local LeaderboardUpdate = ReplicatedStorage:FindFirstChild("LeaderboardUpdate") or Instance.new("RemoteEvent")
+
+LeaderboardUpdate.Name = "LeaderboardUpdate"
+LeaderboardUpdate.Parent = ReplicatedStorage
+
+local UPDATE_INTERVAL = 10 -- seconds between leaderboard refreshes
+
+local function buildLeaderboardData()
+	local data = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		table.insert(data, {
+			Name = player.Name,
+			UserId = player.UserId,
+			Money = MoneyManager.GetMoney(player)
+		})
+	end
+
+	-- Sort by money (highest first)
+	table.sort(data, function(a, b)
+		return a.Money > b.Money
+	end)
+
+	return data
+end
+
+-- Send leaderboard to all clients
+local function updateLeaderboard()
+	local data = buildLeaderboardData()
+	for _, player in ipairs(Players:GetPlayers()) do
+		LeaderboardUpdate:FireClient(player, data)
+	end
+end
+
+-- Update leaderboard periodically
+task.spawn(function()
+	while task.wait(UPDATE_INTERVAL) do
+		updateLeaderboard()
+	end
+end)
+
+-- Also update whenever player joins or leaves
+Players.PlayerAdded:Connect(updateLeaderboard)
+Players.PlayerRemoving:Connect(updateLeaderboard)
+
+
+├── MoneyManagerInit
+
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MoneyManager = require(ReplicatedStorage:WaitForChild("MoneyManager"))
+
+MoneyManager.Init()
+print("Money system initialized ✅")
+
+├── Spawning
+
+local spawn = workspace.Spawn
+local players = game:GetService("Players")
+
+local function moveCharacterToSpawn(character)
+    local spPos = spawn.Position
+    -- Move the character model to the spawn position + Y offset
+    character:PivotTo(CFrame.new(spPos + Vector3.new(0, 3, 0)))
+end
+
+players.PlayerAdded:Connect(function(plr)
+    plr.CharacterAdded:Connect(function(character)
+        task.wait(0.2)
+        moveCharacterToSpawn(character)
+    end)
+end)
+
+-- Also handle existing players in case the script is added after some players have joined
+for _, plr in players:GetPlayers() do
+    plr.CharacterAdded:Connect(function(character)
+        task.wait(0.2)
+        moveCharacterToSpawn(character)
+    end)
+end
+
+├── StartTimerHook 
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TimerManager = require(ReplicatedStorage:WaitForChild("TimerManager"))
+local StartGameEvent = ReplicatedStorage:WaitForChild("StartGameEvent")
+
+StartGameEvent.OnServerEvent:Connect(function(player)
+	TimerManager.StartTimer(player)
+end)
+
+├──  TeleportOnTouchCollectionService
+
+local CollectionService = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
+local TELEPORT_TAG = "Teleport"
+
+local function onTouched(hit)
+    local character = hit.Parent
+    local humanoid = character:FindFirstChild("Humanoid")
+    if humanoid and character:IsA("Model") then
+        local spawnPart = Workspace:FindFirstChild("Spawn")
+        if spawnPart then
+			for _,i in character:GetChildren() do
+				i.Position = spawnPart.Position + Vector3.new(0,3,0)
+			end
+        end
+    end
+end
+
+local function bindTouch(part)
+    if part:IsA("BasePart") then
+        part.Touched:Connect(onTouched)
+    end
+end
+
+for _, part in CollectionService:GetTagged(TELEPORT_TAG) do
+    bindTouch(part)
+end
+
+CollectionService:GetInstanceAddedSignal(TELEPORT_TAG):Connect(function(part)
+    bindTouch(part)
+end)
+
+-------------------------------------------------------------------------------------------
+📁 Workspace
+Workspace
+│
+├── Map (Folder) (Map content)
+├── temp stuff (Folder) (Contains main logic part of which takeTimeParts) (Scripts in them: 
+-- Server script inside the part
+local TIME_TO_TAKE = 10
+local DEBOUNCE_TIME = 3
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TimerManager = require(ReplicatedStorage:WaitForChild("TimerManager"))
+
+local part = script.Parent
+local lastTouch = {}
+
+local function onTouch(hit)
+	local character = hit.Parent
+	local player = Players:GetPlayerFromCharacter(character)
+	if not player then return end
+
+	local uid = player.UserId
+	local now = os.clock()
+	if lastTouch[uid] and now - lastTouch[uid] < DEBOUNCE_TIME then
+		return
+	end
+	lastTouch[uid] = now
+
+	-- Only call TimerManager.TakeTime (TimerManager will award money)
+	TimerManager.TakeTime(player, TIME_TO_TAKE)
+end
+
+part.Touched:Connect(onTouch)
+ and 
+-- GiveTimeScript (SERVER — AUTHORITATIVE)
+local TIME_TO_ADD = 10
+local DEBOUNCE_TIME = 3
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+local TimerManager = require(ReplicatedStorage:WaitForChild("TimerManager"))
+
+local part = script.Parent
+local debounce = {} -- [userId] = timestamp
+
+local function onTouch(hit)
+	local character = hit.Parent
+	if not character then return end
+
+	local humanoid = character:FindFirstChild("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then return end
+
+	local player = Players:GetPlayerFromCharacter(character)
+	if not player then return end
+
+	local uid = player.UserId
+	local now = os.clock()
+
+	if debounce[uid] and now - debounce[uid] < DEBOUNCE_TIME then
+		return
+	end
+	debounce[uid] = now
+
+	-- ✅ SINGLE SOURCE OF TRUTH
+	TimerManager.AddTime(player, TIME_TO_ADD)
+end
+
+part.Touched:Connect(onTouch)
+
+├── timerZero (Part)
+
+├── Spawn
+
+Confirmed behavior
+
+TakeTimePart calls TimerManager.TakeTime
+
+GiveTimePart calls TimerManager.AddTime
+
+timerZero is used as a teleport destination when timer hits zero
+
+-------------------------------------------------------------------------------------------
+
+📁 StarterGui
+StarterGui
+│
+├── TimerRelated (ScreenGui)
+│   └── CountdownLabel (TextLabel)
+│       └── SmoothCountdownTimerUI (Timer client):
+		-- SmoothCountdownTimerUI (localscript)
+local label = script.Parent
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local UpdatePlayerTimer = ReplicatedStorage:WaitForChild("UpdatePlayerTimer")
+
+local currentTime = 300
+label.Text = "05:00"
+
+local function formatTime(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	local minutes = math.floor(seconds / 60)
+	local secs = seconds % 60
+	return string.format("%02d:%02d", minutes, secs)
+end
+
+local tweenConnection
+
+local function smoothUpdate(target)
+	if tweenConnection then
+		tweenConnection:Disconnect()
+	end
+
+	local start = currentTime
+	local duration = 0.3
+	local elapsed = 0
+
+	tweenConnection = RunService.RenderStepped:Connect(function(dt)
+		elapsed += dt
+		local alpha = math.clamp(elapsed / duration, 0, 1)
+		currentTime = start + (target - start) * alpha
+		label.Text = formatTime(currentTime)
+
+		if alpha >= 1 then
+			tweenConnection:Disconnect()
+			tweenConnection = nil
+			currentTime = target
+			label.Text = formatTime(currentTime)
+		end
+	end)
+end
+
+UpdatePlayerTimer.OnClientEvent:Connect(function(seconds)
+	smoothUpdate(seconds)
+end)
+
+	└── and (DesignThings)
+│
+├── MoneyRelated (ScreenGui)
+│   └── MoneyFrame (Frame)
+│       └── CurrentMoney (TextLabel)
+│           └── HandleMoneyUpdate (localscript)
+			-- LocalScript: StarterGui > MoneyRelated > MoneyFrame > CurrentMoney
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+
+local UpdateMoneyEvent = ReplicatedStorage:WaitForChild("UpdateMoneyEvent")
+local player = Players.LocalPlayer
+
+local moneyLabel = script.Parent
+moneyLabel.Text = "..."
+
+UpdateMoneyEvent.OnClientEvent:Connect(function(newBalance, change)
+	newBalance = tonumber(newBalance) or 0
+	change = tonumber(change) or 0
+
+	moneyLabel.Text = tostring(newBalance)
+
+	if change ~= 0 then
+		local bubble = Instance.new("TextLabel")
+		bubble.Size = UDim2.new(1, 0, 1, 0)
+		bubble.BackgroundTransparency = 1
+		bubble.Font = Enum.Font.LuckiestGuy
+		bubble.TextScaled = true
+		bubble.TextStrokeTransparency = 0.3
+		bubble.Text = (change > 0 and "+" or "") .. tostring(change)
+		bubble.TextColor3 =
+			change > 0 and Color3.fromRGB(0, 255, 0)
+			or Color3.fromRGB(255, 0, 0)
+
+		bubble.Parent = moneyLabel
+
+		local tween = TweenService:Create(
+			bubble,
+			TweenInfo.new(1.2),
+			{ Position = UDim2.new(0, 0, -1, 0), TextTransparency = 1 }
+		)
+
+		tween:Play()
+		tween.Completed:Once(function()
+			bubble:Destroy()
+		end)
+	end
+end)
+		
+├── FramesToDisplay (ScreenGUI)
+	└── LeaderboardFrame (ScrollingFrame)
+		└── LeaderManager (localscript) 
+				--// LocalScript inside LeaderboardFrame
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LeaderboardUpdate = ReplicatedStorage:WaitForChild("LeaderboardUpdate")
+
+local frame = script.Parent
+local template = frame:WaitForChild("TemplateFrame")
+template.Visible = false -- hide template
+
+-- Clean + rebuild leaderboard
+local function updateLeaderboard(data)
+	for _, child in ipairs(frame:GetChildren()) do
+		if child:IsA("Frame") and child ~= template then
+			child:Destroy()
+		end
+	end
+
+	for i, info in ipairs(data) do
+		local clone = template:Clone()
+		clone.Visible = true
+		clone.Parent = frame
+
+		clone.PlayerTemplate.Text = info.Name
+		clone.Money.Text = tostring(info.Money)
+
+		-- Load player avatar
+		local thumbType = Enum.ThumbnailType.HeadShot
+		local thumbSize = Enum.ThumbnailSize.Size100x100
+		local content, _ = game:GetService("Players"):GetUserThumbnailAsync(info.UserId, thumbType, thumbSize)
+		clone.AvatarTemplate.Image = content
+	end
+end
+
+LeaderboardUpdate.OnClientEvent:Connect(updateLeaderboard)
+
+		└── ModeSwitcher (localscript) (Not working future fix)
+				--// LocalScript inside LeaderboardFrame
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LeaderboardUpdate = ReplicatedStorage:WaitForChild("LeaderboardUpdate")
+
+local frame = script.Parent
+local template = frame:WaitForChild("TemplateFrame")
+template.Visible = false
+
+local mode = "Money" -- current display mode; later we can toggle this
+
+local function updateLeaderboard(data)
+	for _, child in ipairs(frame:GetChildren()) do
+		if child:IsA("Frame") and child ~= template then
+			child:Destroy()
+		end
+	end
+
+	for i, info in ipairs(data) do
+		local clone = template:Clone()
+		clone.Visible = true
+		clone.Parent = frame
+
+		clone.PlayerTemplate.Text = info.Name
+
+		if mode == "Money" then
+			clone.Money.Text = tostring(info.Money)
+		elseif mode == "Speedrun" then
+			clone.Money.Text = string.format("%.2f", info.SpeedrunTime or 0)
+		end
+
+		local thumbType = Enum.ThumbnailType.HeadShot
+		local thumbSize = Enum.ThumbnailSize.Size100x100
+		local content = game:GetService("Players"):GetUserThumbnailAsync(info.UserId, thumbType, thumbSize)
+		clone.AvatarTemplate.Image = content
+	end
+end
+
+LeaderboardUpdate.OnClientEvent:Connect(updateLeaderboard)
+		└── TemplateFrame (Frame) (Template for Avatar, Money and PlayerTemplate for the leaderboard)
+	└── LeaderboardSwitcher (Frame)
+		└── MoneyButton (TextButton) (Not working)
+		└── SpeedrunButton (TextButton) (Not working - by this i mean that you cant switch between Money leaderboard and speedrun leaderboard - which is even not functional yet)
+
+├── leftGUI (ScreenGUI)
+	└── TweenButtonsGrowEffect (localscript)
+		local TweenService = game:GetService("TweenService")
+local leftGui = script.Parent
+
+-- Collect all direct child buttons and their original positions
+local buttons = {}
+local originalPositions = {}
+
+for _, child in leftGui:GetChildren() do
+    if child:IsA("GuiObject") then
+        local uiScale = child:FindFirstChildOfClass("UIScale")
+        if uiScale then
+            table.insert(buttons, child)
+            originalPositions[child] = child.Position
+        end
+    end
+end
+
+local growScale = 1.2
+local tweenTime = 0.3
+
+for _, button in buttons do
+    local uiScale = button:FindFirstChildOfClass("UIScale")
+    if uiScale then
+        button.MouseEnter:Connect(function()
+            -- Tween this button's UIScale to grow
+            local growTween = TweenService:Create(uiScale, TweenInfo.new(tweenTime, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = growScale})
+            growTween:Play()
+
+            -- Calculate how much to push other buttons (based on button's height)
+            local sizeY
+            if button.Size.Y.Scale > 0 then
+                sizeY = button.Size.Y.Scale * leftGui.AbsoluteSize.Y
+            else
+                sizeY = button.Size.Y.Offset
+            end
+            local pushAmount = sizeY * (growScale - 1)
+
+            -- Get the Y position of the hovered button
+            local hoveredY = button.AbsolutePosition.Y
+
+            for _, other in buttons do
+                if other ~= button then
+                    local origPos = originalPositions[other]
+                    local otherY = other.AbsolutePosition.Y
+
+                    -- If other is above hovered, move up; if below, move down
+                    local offset = 0
+                    if otherY < hoveredY then
+                        offset = -pushAmount
+                    elseif otherY > hoveredY then
+                        offset = pushAmount
+                    end
+
+                    local newPos = UDim2.new(origPos.X.Scale, origPos.X.Offset, origPos.Y.Scale, origPos.Y.Offset + offset)
+                    local posTween = TweenService:Create(other, TweenInfo.new(tweenTime, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Position = newPos})
+                    posTween:Play()
+                end
+            end
+        end)
+
+        button.MouseLeave:Connect(function()
+            -- Tween this button's UIScale back to normal
+            local shrinkTween = TweenService:Create(uiScale, TweenInfo.new(tweenTime, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Scale = 1})
+            shrinkTween:Play()
+
+            -- Tween other buttons back to their original positions
+            for _, other in buttons do
+                if other ~= button then
+                    local origPos = originalPositions[other]
+                    local posTween = TweenService:Create(other, TweenInfo.new(tweenTime, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Position = origPos})
+                    posTween:Play()
+                end
+            end
+        end)
+    end
+end
+		
+	└── Shop (TextButton)	
+		└── ShopFrame (ScrollingFrame) (No shop functionality logic)
+	└── VIP (TextButton)
+		└── BuggyFixLater (localscript): 
+			local MarketplaceService = game:GetService("MarketplaceService")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+
+local GAMEPASS_ID = 1564103392
+
+local button = script.Parent
+
+-- Helper function to set CanCollide = true for all parts in WallPArts folder
+local function enableWallParts()
+    local wallPartsFolder = workspace:FindFirstChild("WallParts")
+    if wallPartsFolder then
+        for i, part in wallPartsFolder:GetChildren() do
+            if part:IsA("BasePart") then
+                part.CanCollide = true
+            end
+        end
+    end
+end
+
+-- Check ownership and enable wall parts if owned
+local function checkAndEnable()
+    local success, ownsPass = pcall(function()
+        return MarketplaceService:UserOwnsGamePassAsync(player.UserId, GAMEPASS_ID)
+    end)
+    if success and ownsPass then
+        enableWallParts()
+    end
+end
+
+-- Button click triggers purchase prompt
+button.MouseButton1Click:Connect(function()
+    MarketplaceService:PromptGamePassPurchase(player, GAMEPASS_ID)
+    -- After prompt, check ownership again after a short delay
+    task.wait(2)
+    checkAndEnable()
+end)
+
+-- Also check on script startup (in case player already owns the pass)
+checkAndEnable()
+
+├── Extras (SreenGUI)(Contains Elements for later- dont mind them)
+	└── SpeenTheWheel (TextButton)
+Confirmed
+
+Timer LocalScript listens to UpdatePlayerTimer
+
+Money LocalScript listens to UpdateMoneyEvent
+
+Floating money bubble is created client-side
+
+-------------------------------------------------------------------------------------------
+📁 Players (runtime)
+Players
+│
+└── Player
+    └── PlayerMoney (IntValue)
+
+
+Confirmed
+
+Created by MoneyManager
+
+Used for persistence and resync after respawn
+-------------------------------------------------------------------------------------------
+📁 StarterPlayer
+├──📁 StarterCharacterScripts (Empty)
+├──📁 StarterPlayerScripts
+	└── FloatingTimeUI (localscript):
+		-- FloatingTimeUI (CLIENT)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+
+local ShowFloatingTimeMessage = ReplicatedStorage:WaitForChild("ShowFloatingTimeMessage")
+
+local function showFloatingMessage(text)
+	local character = player.Character or player.CharacterAdded:Wait()
+	local head = character:WaitForChild("Head")
+
+	local gui = Instance.new("BillboardGui")
+	gui.Size = UDim2.new(0, 200, 0, 60)
+	gui.StudsOffset = Vector3.new(0, 3, 0)
+	gui.AlwaysOnTop = true
+	gui.Adornee = head
+	gui.Parent = head
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.TextScaled = true
+	label.Font = Enum.Font.LuckiestGuy
+	label.TextStrokeTransparency = 0.3
+	label.Text = text
+
+	if text:sub(1, 1) == "+" then
+		label.TextColor3 = Color3.fromRGB(0, 255, 0)
+	else
+		label.TextColor3 = Color3.fromRGB(255, 0, 0)
+	end
+
+	label.Parent = gui
+
+	local moveTween = TweenService:Create(gui, TweenInfo.new(2), {
+		StudsOffset = gui.StudsOffset + Vector3.new(0, 2, 0)
+	})
+
+	local fadeTween = TweenService:Create(label, TweenInfo.new(2), {
+		TextTransparency = 1,
+		TextStrokeTransparency = 1
+	})
+
+	moveTween:Play()
+	fadeTween:Play()
+
+	fadeTween.Completed:Connect(function()
+		gui:Destroy()
+	end)
+end
+
+ShowFloatingTimeMessage.OnClientEvent:Connect(showFloatingMessage)
+
+	└── StartGameClient (localscript): 
+		-- Start Game Client Handler
+-- This script manages the initial start game UI and player controls
+
+local Players = game:GetService("Players")
+local StarterGui = game:GetService("StarterGui")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- RemoteEvent to communicate with server
+local startGameEvent = ReplicatedStorage:WaitForChild("StartGameEvent")
+
+-- Configuration
+local GAME_TIME_LIMIT = 300 -- 5 minutes in seconds
+
+-- State tracking
+local gameStarted = false
+local originalWalkSpeed = 16
+local originalJumpPower = 50
+local originalCameraType = Enum.CameraType.Custom
+
+-- Create Start GUI
+local function createStartGui()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "StartGameGui"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.Parent = playerGui
+    
+    -- Main frame
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, 400, 0, 200)
+    mainFrame.Position = UDim2.new(0.5, -200, 0.5, -100)
+    mainFrame.BackgroundColor3 = Color3.new(0.1, 0.1, 0.1)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Parent = screenGui
+    
+    -- Add corner rounding
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = mainFrame
+    
+    -- Add stroke
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.new(0.3, 0.3, 0.3)
+    stroke.Thickness = 2
+    stroke.Parent = mainFrame
+    
+    -- Title label
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Name = "TitleLabel"
+    titleLabel.Size = UDim2.new(1, 0, 0, 60)
+    titleLabel.Position = UDim2.new(0, 0, 0, 20)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text = "Time Challenge"
+    titleLabel.TextColor3 = Color3.new(1, 1, 1)
+    titleLabel.TextScaled = true
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.Parent = mainFrame
+    
+    -- Start button
+    local startButton = Instance.new("TextButton")
+    startButton.Name = "StartButton"
+    startButton.Size = UDim2.new(0, 150, 0, 50)
+    startButton.Position = UDim2.new(0.5, -75, 0.5, 10)
+    startButton.BackgroundColor3 = Color3.new(0.2, 0.8, 0.2)
+    startButton.BorderSizePixel = 0
+    startButton.Text = "Start"
+    startButton.TextColor3 = Color3.new(1, 1, 1)
+    startButton.TextScaled = true
+    startButton.Font = Enum.Font.GothamBold
+    startButton.Parent = mainFrame
+    
+    -- Button corner
+    local buttonCorner = Instance.new("UICorner")
+    buttonCorner.CornerRadius = UDim.new(0, 8)
+    buttonCorner.Parent = startButton
+    
+    -- Button hover effects
+    startButton.MouseEnter:Connect(function()
+        startButton.BackgroundColor3 = Color3.new(0.3, 0.9, 0.3)
+    end)
+    
+    startButton.MouseLeave:Connect(function()
+        startButton.BackgroundColor3 = Color3.new(0.2, 0.8, 0.2)
+    end)
+    
+    return screenGui, startButton
+end
+
+-- Apply blur effect
+local function applyBlurEffect()
+    local lighting = game:GetService("Lighting")
+    local blur = Instance.new("BlurEffect")
+    blur.Name = "StartGameBlur"
+    blur.Size = 24
+    blur.Enabled = true
+    blur.Parent = lighting
+end
+
+-- Remove blur effect
+local function removeBlurEffect()
+    local lighting = game:GetService("Lighting")
+    local blur = lighting:FindFirstChild("StartGameBlur")
+    if blur then
+        blur:Destroy()
+    end
+end
+
+-- Disable player movement and camera
+local function disablePlayerControls()
+    local character = player.Character
+    if character then
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            originalWalkSpeed = humanoid.WalkSpeed
+            originalJumpPower = humanoid.JumpPower
+            humanoid.WalkSpeed = 0
+            humanoid.JumpPower = 0
+        end
+    end
+    
+    -- Disable camera controls
+    local camera = workspace.CurrentCamera
+    originalCameraType = camera.CameraType
+    camera.CameraType = Enum.CameraType.Fixed
+end
+
+-- Enable player movement and camera
+local function enablePlayerControls()
+    local character = player.Character
+    if character then
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            humanoid.WalkSpeed = originalWalkSpeed
+            humanoid.JumpPower = originalJumpPower
+        end
+    end
+    
+    -- Enable camera controls
+    local camera = workspace.CurrentCamera
+    camera.CameraType = originalCameraType
+end
+
+-- Hide all existing GUIs except our start GUI
+local function hideExistingGuis()
+    for _, gui in pairs(playerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Name ~= "StartGameGui" then
+            gui.Enabled = false
+        end
+    end
+end
+
+-- Show all hidden GUIs
+local function showExistingGuis()
+    for _, gui in pairs(playerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Name ~= "StartGameGui" then
+            gui.Enabled = true
+        end
+    end
+end
+
+-- Continuously hide new GUIs that might be created
+local function startGuiHidingLoop()
+    task.spawn(function()
+        while not gameStarted do
+            hideExistingGuis()
+            task.wait(0.1) -- Check frequently
+        end
+    end)
+end
+
+-- Initialize the start game sequence
+local function initializeStartSequence()
+    if gameStarted then return end
+    
+    -- Create start GUI
+    local startGui, startButton = createStartGui()
+    
+    -- Apply visual effects
+    applyBlurEffect()
+    
+    -- Disable player controls
+    disablePlayerControls()
+    
+    -- Hide existing GUIs
+    hideExistingGuis()
+    
+    -- Connect start button click
+    startButton.MouseButton1Click:Connect(function()
+        if gameStarted then return end
+        
+        gameStarted = true
+        
+        -- Remove blur effect
+        removeBlurEffect()
+        
+        -- Enable player controls
+        enablePlayerControls()
+        
+        -- Show existing GUIs
+        showExistingGuis()
+        
+        -- Destroy start GUI
+        startGui:Destroy()
+        
+        -- Notify server to start the game
+        startGameEvent:FireServer()
+    end)
+end
+
+-- Wait for character to load
+player.CharacterAdded:Connect(function(character)
+    character:WaitForChild("Humanoid")
+    if not gameStarted then
+        task.wait(1) -- Small delay to ensure everything is loaded
+        initializeStartSequence()
+    end
+end)
+
+-- Initialize if character already exists
+if player.Character then
+    local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        initializeStartSequence()
+    end
+end
+
+		

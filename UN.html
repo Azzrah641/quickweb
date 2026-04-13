@@ -1,0 +1,34 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+    <style>
+        #Visible {
+            color: cadetblue;
+        }
+        #dateButton {
+            display: inline-block;
+            padding: 10px 20px;
+            font-size: 16px;
+            cursor: pointer;
+            background-color: lightblue;
+            border: none;
+            border-radius: 5px;
+        }
+    </style>
+</head>
+<body>
+    <h1 color = "lightblue"> What date is it? </h1>
+    <p font-size = "45px"> Answer : <span button id="dateButton" onclick="showDate()" > Click to show date </span></button>
+    <h1 color = "lightblue"> What is your name </h1>
+    <p font-size = "45px"> Answer : <span button id="dateButton" onclick="showDate()" > Click to show date </span></button>
+        <p style="color: rgb(53, 55, 139);">Hi</p>
+
+    <script>
+        function showDate() {
+            document.getElementById("dateButton").innerHTML = "Today's date: " + new Date().toLocaleDateString();
+        }
+        
+    </script>
+    <h1> This was done in a rush</h1>
+</body>
+</html>

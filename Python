@@ -1,0 +1,29 @@
+import random
+print("At least this part works")
+
+score = 0
+# Start a loop that continues as long as the program is running
+while True:
+    num = random.randint(0, 10)
+    print("\nStarting new round! Guess a number between 0 and 10.")
+    
+    # Inner loop to allow multiple guesses for a single 'num'
+    while True:
+        try:
+            # Get user input inside the loop
+            user_input = int(input("Try guessing the number: "))
+
+            if user_input > num:
+                print("Too high, try again!")
+            elif user_input < num:
+                print("Too low, try again!")
+            elif user_input == num:
+                print("You got it correct!!!")
+                score = score + 1
+                print(f"Your current score is: {score}")
+                # Break the inner loop to start a new round/new random number
+                break
+        except ValueError:
+            # Handle cases where the user doesn't enter a number
+            print("Invalid input. Please enter a whole number.")
+
